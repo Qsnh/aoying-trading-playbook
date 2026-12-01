@@ -29,7 +29,7 @@
 ```
 SKILL.md                    # 分流、美股事件链、分析流程、规则、输出模板
 references/evidence.md      # 成交统计、关键案例时间线、自述核对、他的原话
-scripts/market_snapshot.py  # 行情快照（OKX 公开接口，免 API Key），支持 --at 复盘
+scripts/market_snapshot.py  # 行情快照（币安公开接口，免 API Key），支持 --at 复盘
 scripts/position_calc.py    # 实际杠杆、爆仓价、加仓/止损后的变化
 scripts/aoying_feed.py      # 他的带单号概况、按订单合并的成交、推算持仓、最新推文
 ```

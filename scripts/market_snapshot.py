@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """用熬鹰的框架给行情拍一张快照：趋势阶段、进场位置、情绪拥挤度、美股 AI 链联动。
 
-数据源：OKX 公开接口，无需 API Key。加密币和美股永续（NVDA/MU/SNDK/SKHYNIX…）都从这里取。
+数据源：币安公开接口，无需 API Key。加密币和美股永续（NVDA/MU/SNDK/SKHYNIX…）都取币安 U 本位合约，ETH/BTC 汇率取币安现货。
+走 www.binance.com 域名：fapi.binance.com、api.binance.com 在部分地区会返回“受限地区”，www 域名下是同一套公开接口。
 用法：
   python3 market_snapshot.py                 # 默认 BTC ETH HYPE + AI 链
   python3 market_snapshot.py BTC ETH SOL     # 自定义加密币
@@ -10,7 +11,9 @@
 """
 import argparse, json, ssl, subprocess, sys, time, urllib.request
 
-BASE = "https://www.okx.com/api/v5"
+BASE = "https://www.binance.com"
+FAPI = "/fapi/v1"  # U 本位合约
+SPOT = "/api/v3"   # 现货
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131 Safari/537.36"
 
 
@@ -26,6 +29,14 @@ def fetch(path, base=BASE):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": UA})
             return json.load(urllib.request.urlopen(req, timeout=20))
+        except urllib.error.HTTPError as e:
+            # 币安的业务错误（品种不存在、地区受限）是 4xx 加一段 JSON，原样交给调用方判断；限频和 5xx 才重试
+            if e.code not in (418, 429) and e.code < 500:
+                try:
+                    return json.load(e)
+                except ValueError:
+                    raise RuntimeError(f"请求失败: {url} HTTP {e.code}")
+            time.sleep(1 + attempt)
         except (ssl.SSLError, urllib.error.URLError) as e:
             # 有些网络环境的代理会让 Python 证书校验失败，退回到系统 curl
             if "CERTIFICATE" in str(e):
@@ -39,35 +50,16 @@ def fetch(path, base=BASE):
 AT_MS = None  # 复盘模式：只用这个时间点之前的 K 线
 
 
-def _parse(data):
-    return [dict(t=int(r[0]), o=float(r[1]), h=float(r[2]), l=float(r[3]), c=float(r[4]), done=r[8] == "1") for r in data]
-
-
-def candles(inst, bar, limit=300):
-    if AT_MS is None:
-        d = fetch(f"/market/candles?instId={inst}&bar={bar}&limit={limit}")
-        if d.get("code") != "0" or not d["data"]:
-            return None
-        return _parse(d["data"])[::-1]  # OKX 返回新→旧，这里转成旧→新
-    # 历史接口每页最多 100 根，用 after 往前翻页
-    rows, after = [], AT_MS
-    while len(rows) < limit:
-        d = fetch(f"/market/history-candles?instId={inst}&bar={bar}&after={after}&limit=100")
-        if d.get("code") != "0" or not d["data"]:
-            break
-        page = _parse(d["data"])
-        rows += page
-        after = page[-1]["t"]
-        if len(page) < 100:
-            break
-    if not rows:
+def candles(symbol, interval, limit=300, api=FAPI):
+    q = f"{api}/klines?symbol={symbol}&interval={interval}&limit={limit}"
+    if AT_MS is not None:
+        q += f"&endTime={AT_MS - 1}"  # 复盘：只要开盘时间早于这个时间点的 K 线，一次最多 1500 根，不用翻页
+    d = fetch(q)
+    if not isinstance(d, list) or not d:
         return None
-    rows = rows[::-1]
-    # 复盘时间点所在的那根 K 线还没走完，标成未完成
-    span = {"1H": 3600e3, "4H": 4 * 3600e3, "1Dutc": 86400e3}[bar]
-    for r in rows:
-        r["done"] = r["t"] + span <= AT_MS
-    return rows
+    # 币安返回旧→新。收盘时间还没到的那根（实时的最新一根、复盘时间点所在的那根）标成未完成
+    cutoff = AT_MS or time.time() * 1000
+    return [dict(t=r[0], o=float(r[1]), h=float(r[2]), l=float(r[3]), c=float(r[4]), done=r[6] < cutoff) for r in d]
 
 
 def ma(xs, n):
@@ -88,13 +80,21 @@ def pct(a, b):
     return (a / b - 1) * 100 if a and b else None
 
 
-def analyze(inst):
+def analyze(name, inst=None, api=FAPI):
+    """name 是显示名（BTC、NVDA），inst 是币安的交易对，默认 name + USDT 的 U 本位永续。"""
+    if inst is None:
+        # 币安把 PEPE、SHIB 这类低价币按 1000 枚报价（1000PEPEUSDT），直接的交易对没有时再试一次
+        a = analyze(name, f"{name}USDT")
+        if "error" in a:
+            b = analyze(f"1000{name}", f"1000{name}USDT")
+            a = a if "error" in b else b
+        return a
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(3) as ex:
-        f1, f4, fh = ex.submit(candles, inst, "1Dutc"), ex.submit(candles, inst, "4H"), ex.submit(candles, inst, "1H", 200)
+        f1, f4, fh = ex.submit(candles, inst, "1d", api=api), ex.submit(candles, inst, "4h", api=api), ex.submit(candles, inst, "1h", 200, api)
         d1, h4, h1 = f1.result(), f4.result(), fh.result()
     if not d1 or not h1:
-        return {"inst": inst, "error": "无数据（品种不存在或接口受限）"}
+        return {"name": name, "inst": inst, "error": "无数据（品种不存在或接口受限）"}
     px = h1[-1]["c"]
     dc = [r["c"] for r in d1 if r["done"]]
     m20, m50, m120 = ma(dc, 20), ma(dc, 50), ma(dc, 120)
@@ -109,12 +109,12 @@ def analyze(inst):
     pos7 = (px - lo7) / (hi7 - lo7) * 100 if hi7 > lo7 else 50
     d30 = d1[-31:-1]
     lo30, hi30 = min(r["l"] for r in d30), max(r["h"] for r in d30)
-    # 拆股、合约面值调整会让均线失真（例如 SNDK 在 2026-11 出现过约 15 倍的跳变）
+    # 拆股、合约面值调整会让均线失真（例如币安 SNDK 永续 2026-11-20 的日线收盘从 749 跳到 81）
     jumps = [i for i in range(1, len(dc)) if dc[i] / dc[i - 1] > 2 or dc[i] / dc[i - 1] < 0.5]
     c1 = [r["c"] for r in h1]
     c4 = [r["c"] for r in h4] if h4 else []
     return {
-        "inst": inst, "price": px,
+        "name": name, "inst": inst, "price": px,
         "ma20": m20, "ma50": m50, "ma120": m120, "high7d": hi7, "low7d": lo7,
         "regime": regime,
         "vs_ma20_pct": pct(px, m20), "vs_ma50_pct": pct(px, m50), "vs_ma120_pct": pct(px, m120),
@@ -153,21 +153,21 @@ def entry_hint(a):
 
 
 def sentiment(ccy):
-    out = {}
+    sym, out = f"{ccy}USDT", {}
     try:
-        fr = fetch(f"/public/funding-rate?instId={ccy}-USDT-SWAP")["data"][0]
-        out["funding_rate_pct"] = float(fr["fundingRate"]) * 100
+        out["funding_rate_pct"] = float(fetch(f"{FAPI}/premiumIndex?symbol={sym}")["lastFundingRate"]) * 100
+    except Exception:
+        pass
+    try:  # 下面两个统计接口返回旧→新
+        ls = fetch(f"/futures/data/globalLongShortAccountRatio?symbol={sym}&period=1d&limit=7")
+        out["long_short_ratio_now"] = float(ls[-1]["longShortRatio"])
+        out["long_short_ratio_7d_avg"] = sum(float(x["longShortRatio"]) for x in ls) / len(ls)
     except Exception:
         pass
     try:
-        ls = fetch(f"/rubik/stat/contracts/long-short-account-ratio?ccy={ccy}&period=1D")["data"]
-        out["long_short_ratio_now"] = float(ls[0][1])
-        out["long_short_ratio_7d_avg"] = sum(float(x[1]) for x in ls[:7]) / min(7, len(ls))
-    except Exception:
-        pass
-    try:
-        oi = fetch(f"/rubik/stat/contracts/open-interest-volume?ccy={ccy}&period=1D")["data"]
-        out["oi_chg_3d_pct"] = pct(float(oi[0][1]), float(oi[3][1]))
+        oi = fetch(f"/futures/data/openInterestHist?symbol={sym}&period=1d&limit=4")
+        # 用币数而不是美元市值，价格涨跌不会把持仓量带着变
+        out["oi_chg_3d_pct"] = pct(float(oi[-1]["sumOpenInterest"]), float(oi[0]["sumOpenInterest"]))
     except Exception:
         pass
     return out
@@ -222,22 +222,21 @@ def main():
     coins = [c.upper() for c in args.coins]
     stocks = [s.strip().upper() for s in args.stocks.split(",") if s.strip()]
     from concurrent.futures import ThreadPoolExecutor
-    insts = [f"{c}-USDT-SWAP" for c in coins] + [f"{s}-USDT-SWAP" for s in stocks]
-    with ThreadPoolExecutor(3) as ex:  # OKX 公共接口限频约 20 次/2 秒，别开太多线程
-        rows = list(ex.map(analyze, insts))
+    with ThreadPoolExecutor(3) as ex:  # 每个品种再开 3 个请求，同时最多 9 个，离币安每分钟 2400 权重的上限很远
+        rows = list(ex.map(analyze, coins + stocks))
     for r in rows:
         r["entry_hint"] = entry_hint(r)
     if "ETH" in coins and "BTC" in coins:
-        eb = analyze("ETH-BTC")  # 现货 ETH/BTC 汇率
+        eb = analyze("ETH/BTC", "ETHBTC", SPOT)  # 现货 ETH/BTC 汇率
         eb["entry_hint"] = "汇率走强=ETH 比 BTC 强（反弹时更适合做多 ETH）；走弱=ETH 更弱（下跌时更适合空 ETH）"
         rows.append(eb)
     # 资金费率/多空比接口只给最近数据，复盘模式下跳过
     senti = {} if AT_MS else {c: sentiment(c) for c in coins if c in ("BTC", "ETH")}
     fg = fear_greed()
-    ai = [r for r in rows if r["inst"].split("-")[0] in stocks and "error" not in r and not r.get("price_jump_warning")]
-    ai_broken = [r["inst"].split("-")[0] for r in ai if r["broke_30d_low"]]
-    ai_weak = [r["inst"].split("-")[0] for r in ai if r["regime"] == "下跌趋势"]
-    ai_bounce = [r["inst"].split("-")[0] for r in ai if (r["chg_24h_pct"] or 0) >= 3]
+    ai = [r for r in rows if r["name"] in stocks and "error" not in r and not r.get("price_jump_warning")]
+    ai_broken = [r["name"] for r in ai if r["broke_30d_low"]]
+    ai_weak = [r["name"] for r in ai if r["regime"] == "下跌趋势"]
+    ai_bounce = [r["name"] for r in ai if (r["chg_24h_pct"] or 0) >= 3]
     import datetime as dt
     now_ms = AT_MS or int(time.time() * 1000)
     bj = dt.datetime.fromtimestamp(now_ms / 1000, dt.timezone.utc) + dt.timedelta(hours=8)
@@ -252,15 +251,15 @@ def main():
         return
 
     tag = "复盘快照" if AT_MS else "行情快照"
-    print(f"# {tag}（北京时间 {result['snapshot_time_beijing']}，数据源 OKX）\n")
+    print(f"# {tag}（北京时间 {result['snapshot_time_beijing']}，数据源 币安）\n")
     print("| 品种 | 价格 | 趋势阶段 | 距MA20 | 距MA50 | MA20斜率5d | 7日区间位置 | 4h | 24h | 72h | RSI4h | RSI日 | 破30日低/高 | 进场位置提示 |")
     print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for r in rows:
         if "error" in r:
-            print(f"| {r['inst']} | {r['error']} |" + " |" * 12)
+            print(f"| {r['name']} | {r['error']} |" + " |" * 12)
             continue
         brk = "破低" if r["broke_30d_low"] else "破高" if r["broke_30d_high"] else "-"
-        print(f"| {r['inst'].replace('-USDT-SWAP','')} | {r['price']:g} | {r['regime']} | {fmt(r['vs_ma20_pct'],1,'%')} | {fmt(r['vs_ma50_pct'],1,'%')} | "
+        print(f"| {r['name']} | {r['price']:g} | {r['regime']} | {fmt(r['vs_ma20_pct'],1,'%')} | {fmt(r['vs_ma50_pct'],1,'%')} | "
               f"{fmt(r['ma20_slope_5d_pct'],1,'%')} | {fmt(r['range7d_pos_pct'],0,'%')} | {fmt(r['chg_4h_pct'],1,'%')} | {fmt(r['chg_24h_pct'],1,'%')} | "
               f"{fmt(r['chg_72h_pct'],1,'%')} | {fmt(r['rsi_4h'],0)} | {fmt(r['rsi_1d'],0)} | {brk} | {r['entry_hint']} |")
     print("\n## 关键价位")
@@ -268,9 +267,9 @@ def main():
         if "error" in r:
             continue
         g = lambda k: "-" if r.get(k) is None else f"{r[k]:.6g}"
-        print(f"- {r['inst'].replace('-USDT-SWAP','')}: MA20 {g('ma20')}，MA50 {g('ma50')}，MA120 {g('ma120')}；"
+        print(f"- {r['name']}: MA20 {g('ma20')}，MA50 {g('ma50')}，MA120 {g('ma120')}；"
               f"7日高/低 {g('high7d')} / {g('low7d')}；30日高/低 {g('high30d')} / {g('low30d')}")
-    print("\n## 合约情绪（OKX）")
+    print("\n## 合约情绪（币安 U 本位合约）")
     if fg:
         print(f"- 恐慌贪婪指数：{fg['now']}（{fg['label']}），7天前 {fg['7d_ago']}")
     if AT_MS:
